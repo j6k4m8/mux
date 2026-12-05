@@ -1,11 +1,11 @@
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { render, screen, waitFor, within } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, test, vi } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import SyncScreen from './SyncScreen.svelte';
 import type { AccountSummary, OperationActivitySummary } from './types';
 
-const now = Date.now();
+const now = Date.UTC(2026, 7, 22, 16);
 
 const work: AccountSummary = {
   id: 'acc_work',
@@ -108,6 +108,11 @@ function accountRow(accountId: string): HTMLElement {
 }
 
 describe('sync status screen', () => {
+  beforeEach(() => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    return () => { clock.mockRestore(); };
+  });
+
   test('reads the journal once on mount and shows every account with its cadence', async () => {
     const { calls } = await renderSync([work, home], { operations: [] });
 
