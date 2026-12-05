@@ -249,6 +249,8 @@ fn run_at_path(
         "archive operation lost its thread identity",
     )?;
     let inbox_lookup = store.get_thread_summary(ThreadLookupInput {
+        hidden_account_ids: Vec::new(),
+        container_id: None,
         thread_id: TARGET_THREAD_ID,
         query: None,
         account_id: None,
@@ -256,6 +258,8 @@ fn run_at_path(
         timezone_offset_minutes: 0,
     })?;
     let archive_lookup = store.get_thread_summary(ThreadLookupInput {
+        hidden_account_ids: Vec::new(),
+        container_id: None,
         thread_id: TARGET_THREAD_ID,
         query: None,
         account_id: None,
@@ -302,6 +306,8 @@ fn run_at_path(
         "an interrupted retry-safe mutation was not recovered for retry",
     )?;
     let recovered_archive = store.get_thread_summary(ThreadLookupInput {
+        hidden_account_ids: Vec::new(),
+        container_id: None,
         thread_id: TARGET_THREAD_ID,
         query: None,
         account_id: None,

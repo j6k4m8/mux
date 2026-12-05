@@ -8,9 +8,9 @@ Mux has no product HTTP API. Svelte calls the allowlisted Rust commands register
 | --- | --- |
 | `mailbox_bootstrap` | Accounts, view counts, per-account folders and labels, schema version, and header-only draft summaries |
 | `list_threads` | Bounded keyset page for Inbox/Starred/Snoozed/Sent/Archive/Trash/All |
-| `get_thread_summary` | Recover one selected row under the same view and search constraints |
+| `get_thread_summary` | Recover one selected row within the current account, visible accounts, folder, mailbox view, and search query |
 | `get_thread_messages` | Adaptive bounded message page plus attachment metadata and any invitation |
-| `search_threads` | Bounded parsed search over the effective local projection |
+| `search_threads` | Bounded parsed search over the effective local projection. With `view: "query"`, the expression must mention `in:trash` to include Trash. An explicit mailbox view restricts the results to that folder. |
 | `mailbox_stats` | Daily volume, top senders and recipients, and totals over a bounded day window |
 | `read_attachment` | Read one validated attachment through a typed base64 DTO |
 | `get_draft` | Load one full draft explicitly; draft bodies are never in bootstrap |

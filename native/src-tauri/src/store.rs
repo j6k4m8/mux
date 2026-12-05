@@ -406,6 +406,10 @@ pub struct ThreadPage {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadLookupInput {
+    #[serde(default)]
+    hidden_account_ids: Vec<String>,
+    #[serde(default)]
+    container_id: Option<String>,
     thread_id: i64,
     account_id: Option<String>,
     view: Option<String>,
@@ -755,17 +759,8 @@ impl MuxStore {
         let account_id = exact_account_id(input.account_id.as_deref())?;
         let view = input.view.as_deref().unwrap_or("inbox");
         let hidden = Self::hidden_accounts(&input.hidden_account_ids)?;
-        let container_id = match input.container_id.as_deref() {
-            None => None,
-            Some(container_id) => {
-                if account_id.is_none() {
-                    return Err(StoreError::Validation(
-                        "A folder can only be listed within its own account".into(),
-                    ));
-                }
-                Some(bounded_text(container_id, "containerId", 2_048)?)
-            }
-        };
+        let container_id =
+            validated_container(account_id.as_deref(), input.container_id.as_deref())?;
         // Visibility is part of the scope: a cursor cannot be replayed against a
         // different set of hidden accounts, nor against a different folder.
         let hidden_scope = hidden.join(",");
@@ -793,37 +788,14 @@ impl MuxStore {
         }
         let mut conditions = vec!["e.remote_deleted = 0".to_string()];
         let mut values = Vec::new();
-        if let Some(account_id) = account_id.as_deref() {
-            conditions.push("e.account_id = ?".to_string());
-            values.push(Value::Text(bounded_text(account_id, "accountId", 200)?));
-        }
-        if !hidden.is_empty() {
-            let placeholders = std::iter::repeat_n("?", hidden.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            conditions.push(format!("e.account_id NOT IN ({placeholders})"));
-            values.extend(hidden.iter().map(|id| Value::Text(id.clone())));
-        }
+        append_thread_scope(
+            &mut conditions,
+            &mut values,
+            account_id,
+            hidden,
+            container_id,
+        );
         append_mailbox_view(&mut conditions, &mut values, view, snapshot_at)?;
-        if let Some(container_id) = container_id {
-            // A thread is in a folder when any of its live messages is.
-            conditions.push(
-                "EXISTS (
-                   SELECT 1
-                   FROM messages message
-                   JOIN provider_message_refs reference
-                     ON reference.message_id = message.id
-                   JOIN provider_container_memberships membership
-                     ON membership.account_id = reference.account_id
-                    AND membership.remote_message_id = reference.remote_message_id
-                   WHERE message.thread_id = e.id AND message.remote_deleted = 0
-                     AND membership.account_id = e.account_id
-                     AND membership.remote_container_id = ?
-                 )"
-                .into(),
-            );
-            values.push(Value::Text(container_id));
-        }
         if let Some(position) = cursor_position {
             conditions.push("(e.latest_at < ? OR (e.latest_at = ? AND e.id < ?))".into());
             values.push(Value::Integer(position.sort_timestamp));
@@ -888,8 +860,9 @@ impl MuxStore {
             return Err(StoreError::Validation("threadId must be positive".into()));
         }
         let query = input.query.unwrap_or_default();
+        let snapshot_at = now_ms();
         let compiled =
-            crate::search::compile_search(&query, now_ms(), input.timezone_offset_minutes)
+            crate::search::compile_search(&query, snapshot_at, input.timezone_offset_minutes)
                 .map_err(StoreError::Validation)?;
         let mut conditions = vec![
             compiled.clause,
@@ -898,21 +871,28 @@ impl MuxStore {
         ];
         let mut values = compiled.parameters;
         values.push(Value::Integer(input.thread_id));
-        if let Some(account_id) = exact_account_id(input.account_id.as_deref())? {
-            conditions.push("e.account_id = ?".into());
-            values.push(Value::Text(account_id));
-        }
-        append_mailbox_view(
+        let account_id = exact_account_id(input.account_id.as_deref())?;
+        let container_id =
+            validated_container(account_id.as_deref(), input.container_id.as_deref())?;
+        let hidden = Self::hidden_accounts(&input.hidden_account_ids)?;
+        append_thread_scope(
+            &mut conditions,
+            &mut values,
+            account_id,
+            hidden,
+            container_id,
+        );
+        append_search_view(
             &mut conditions,
             &mut values,
             input.view.as_deref().unwrap_or("inbox"),
-            now_ms(),
+            snapshot_at,
+            compiled.mentions_trash,
         )?;
         let sql = format!(
             "SELECT e.id, e.account_id, e.subject, e.participants, e.snippet, e.latest_at,
                     e.message_count, e.in_inbox, e.unread, e.starred, e.has_from_me, e.category
              FROM thread_effective e
-             LEFT JOIN snoozes s ON s.thread_id = e.id
              WHERE {}",
             conditions.join(" AND ")
         );
@@ -1407,18 +1387,14 @@ impl MuxStore {
         let mut conditions = vec![compiled.clause, "e.remote_deleted = 0".into()];
         let mut values = compiled.parameters;
 
-        if !hidden.is_empty() {
-            let placeholders = std::iter::repeat_n("?", hidden.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            conditions.push(format!("e.account_id NOT IN ({placeholders})"));
-            values.extend(hidden.iter().map(|id| Value::Text(id.clone())));
-        }
-        if let Some(account_id) = account_id {
-            conditions.push("e.account_id = ?".into());
-            values.push(Value::Text(account_id));
-        }
-        append_mailbox_view(&mut conditions, &mut values, view, snapshot_at)?;
+        append_thread_scope(&mut conditions, &mut values, account_id, hidden, None);
+        append_search_view(
+            &mut conditions,
+            &mut values,
+            view,
+            snapshot_at,
+            compiled.mentions_trash,
+        )?;
         if let Some(position) = cursor_position {
             conditions.push("(e.latest_at < ? OR (e.latest_at = ? AND e.id < ?))".into());
             values.push(Value::Integer(position.sort_timestamp));
@@ -1430,7 +1406,6 @@ impl MuxStore {
             "SELECT e.id, e.account_id, e.subject, e.participants, e.snippet, e.latest_at,
                     e.message_count, e.in_inbox, e.unread, e.starred, e.has_from_me, e.category
              FROM thread_effective e
-             LEFT JOIN snoozes s ON s.thread_id = e.id
              WHERE {}
              ORDER BY e.latest_at DESC, e.id DESC
              LIMIT ?",
@@ -4183,6 +4158,60 @@ fn thread_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSu
     })
 }
 
+fn validated_container(
+    account_id: Option<&str>,
+    container_id: Option<&str>,
+) -> Result<Option<String>, StoreError> {
+    if container_id.is_some() && account_id.is_none() {
+        return Err(StoreError::Validation(
+            "A folder can only be listed within its own account".into(),
+        ));
+    }
+    container_id
+        .map(|id| bounded_text(id, "containerId", 2_048))
+        .transpose()
+}
+
+// Apply identical visibility rules to a page and to a selected row recovered after refresh.
+fn append_thread_scope(
+    conditions: &mut Vec<String>,
+    values: &mut Vec<Value>,
+    account_id: Option<String>,
+    hidden: Vec<String>,
+    container_id: Option<String>,
+) {
+    if let Some(account_id) = account_id {
+        conditions.push("e.account_id = ?".into());
+        values.push(Value::Text(account_id));
+    }
+    if !hidden.is_empty() {
+        let placeholders = std::iter::repeat_n("?", hidden.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        conditions.push(format!("e.account_id NOT IN ({placeholders})"));
+        values.extend(hidden.into_iter().map(Value::Text));
+    }
+    if let Some(container_id) = container_id {
+        // A thread is in a folder when any of its live messages is.
+        conditions.push(
+            "EXISTS (
+               SELECT 1
+               FROM messages message
+               JOIN provider_message_refs reference
+                 ON reference.message_id = message.id
+               JOIN provider_container_memberships membership
+                 ON membership.account_id = reference.account_id
+                AND membership.remote_message_id = reference.remote_message_id
+               WHERE message.thread_id = e.id AND message.remote_deleted = 0
+                 AND membership.account_id = e.account_id
+                 AND membership.remote_container_id = ?
+             )"
+            .into(),
+        );
+        values.push(Value::Text(container_id));
+    }
+}
+
 fn message_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
     Ok(MessageSummary {
         id: row.get(0)?,
@@ -4201,6 +4230,22 @@ fn message_summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message
     })
 }
 
+fn append_search_view(
+    conditions: &mut Vec<String>,
+    values: &mut Vec<Value>,
+    view: &str,
+    now: i64,
+    mentions_trash: bool,
+) -> Result<(), StoreError> {
+    match view {
+        // When the expression mentions Trash it decides which rows qualify,
+        // including when the term is negated or appears on one side of OR.
+        "query" if mentions_trash => Ok(()),
+        "query" => append_mailbox_view(conditions, values, "all", now),
+        explicit => append_mailbox_view(conditions, values, explicit, now),
+    }
+}
+
 fn append_mailbox_view(
     conditions: &mut Vec<String>,
     values: &mut Vec<Value>,
@@ -4208,50 +4253,17 @@ fn append_mailbox_view(
     now: i64,
 ) -> Result<(), StoreError> {
     match view {
-        "all" => conditions.push("e.trashed = 0".into()),
-        "inbox" => {
-            conditions.push(
-                "e.trashed = 0 AND e.in_inbox = 1 AND NOT EXISTS (
-                   SELECT 1 FROM snoozes s
-                   WHERE s.thread_id = e.id AND s.wake_at > ?
-                 )"
-                .into(),
-            );
-            values.push(Value::Integer(now));
-        }
-        "archive" => {
-            conditions.push(
-                "e.trashed = 0 AND e.in_inbox = 0 AND NOT EXISTS (
-                   SELECT 1 FROM snoozes s
-                   WHERE s.thread_id = e.id AND s.wake_at > ?
-                 )"
-                .into(),
-            );
-            values.push(Value::Integer(now));
-        }
-        "snoozed" => {
-            conditions.push(
-                "e.trashed = 0 AND EXISTS (
-                   SELECT 1 FROM snoozes s
-                   WHERE s.thread_id = e.id AND s.wake_at > ?
-                 )"
-                .into(),
-            );
-            values.push(Value::Integer(now));
-        }
         "starred" => conditions.push("e.trashed = 0 AND e.starred = 1".into()),
-        "sent" => conditions.push("e.trashed = 0 AND e.has_from_me = 1".into()),
-        "trash" => conditions.push("e.trashed = 1".into()),
         "drafts" => {
             return Err(StoreError::Validation(
                 "Drafts are not part of the thread list".into(),
             ))
         }
-        other => {
-            return Err(StoreError::Validation(format!(
-                "Unsupported mailbox view '{other}'"
-            )))
-        }
+        folder => conditions.push(
+            crate::search::folder_condition(folder, now, values).ok_or_else(|| {
+                StoreError::Validation(format!("Unsupported mailbox view '{folder}'"))
+            })?,
+        ),
     }
     Ok(())
 }
@@ -9017,6 +9029,8 @@ mod tests {
         assert_eq!(result.rows[0].id, 1);
         let scoped = store
             .get_thread_summary(ThreadLookupInput {
+                hidden_account_ids: Vec::new(),
+                container_id: None,
                 thread_id: 1,
                 account_id: Some("acc_work".into()),
                 view: Some("inbox".into()),
@@ -9028,6 +9042,8 @@ mod tests {
         assert_eq!(scoped.id, 1);
         assert!(store
             .get_thread_summary(ThreadLookupInput {
+                hidden_account_ids: Vec::new(),
+                container_id: None,
                 thread_id: 1,
                 account_id: Some("acc_personal".into()),
                 view: Some("inbox".into()),
@@ -9038,6 +9054,8 @@ mod tests {
             .is_none());
         assert!(store
             .get_thread_summary(ThreadLookupInput {
+                hidden_account_ids: Vec::new(),
+                container_id: None,
                 thread_id: 1,
                 account_id: Some("acc_work".into()),
                 view: Some("inbox".into()),
@@ -9097,6 +9115,59 @@ mod tests {
             .rows
             .iter()
             .all(|left| second.rows.iter().all(|right| left.id != right.id)));
+    }
+
+    #[test]
+    fn boolean_trash_search_and_selected_row_lookup_agree() {
+        let directory = tempdir().unwrap();
+        let mut store = MuxStore::open(&directory.path().join("trash-search.db"), true).unwrap();
+        store.apply_thread_action(1, "delete").unwrap();
+
+        for (view, query, expected) in [
+            ("query", "in:all", vec![2, 3, 4, 5]),
+            ("query", "NOT in:trash", vec![2, 3, 4, 5]),
+            ("query", "in:trash OR in:inbox", vec![1, 2, 3, 4]),
+            ("query", "in:all AND in:trash", vec![]),
+            ("query", "in:all OR in:trash", vec![1, 2, 3, 4, 5]),
+            ("query", "NOT (in:trash OR in:inbox)", vec![5]),
+            ("query", "in:trash", vec![1]),
+            ("all", "in:trash OR in:inbox", vec![2, 3, 4]),
+            ("trash", "in:trash OR in:inbox", vec![1]),
+        ] {
+            let page = store
+                .search_threads(SearchInput {
+                    account_id: None,
+                    view: Some(view.into()),
+                    query: query.into(),
+                    cursor: None,
+                    limit: None,
+                    timezone_offset_minutes: 0,
+                    hidden_account_ids: Vec::new(),
+                })
+                .unwrap();
+            let mut ids = page.rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "view {view}, query {query}");
+
+            for thread_id in 1..=DEMO_FIXTURE_THREAD_ID {
+                let recovered = store
+                    .get_thread_summary(ThreadLookupInput {
+                        account_id: None,
+                        view: Some(view.into()),
+                        thread_id,
+                        query: Some(query.into()),
+                        timezone_offset_minutes: 0,
+                        hidden_account_ids: Vec::new(),
+                        container_id: None,
+                    })
+                    .unwrap();
+                assert_eq!(
+                    recovered.is_some(),
+                    ids.contains(&thread_id),
+                    "thread {thread_id}, view {view}, query {query}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -9544,6 +9615,8 @@ mod tests {
 
         assert!(store
             .get_thread_summary(ThreadLookupInput {
+                hidden_account_ids: Vec::new(),
+                container_id: None,
                 thread_id: 8_800_000,
                 account_id: Some("*".into()),
                 view: Some("all".into()),
@@ -9554,6 +9627,8 @@ mod tests {
             .is_some());
         assert!(store
             .get_thread_summary(ThreadLookupInput {
+                hidden_account_ids: Vec::new(),
+                container_id: None,
                 thread_id: 8_800_000,
                 account_id: Some("all".into()),
                 view: Some("all".into()),
@@ -11686,6 +11761,8 @@ mod tests {
         let lookup = |store: &MuxStore, thread_id, view: &str| {
             store
                 .get_thread_summary(ThreadLookupInput {
+                    hidden_account_ids: Vec::new(),
+                    container_id: None,
                     thread_id,
                     account_id: None,
                     view: Some(view.into()),
@@ -11757,6 +11834,25 @@ mod tests {
             ),
             (3, 2, 5, 0)
         );
+
+        // Keep one expired snooze, two active (one per location), and threads
+        // with no snooze row in the same search.
+        store.snooze_thread(2, wake_at).unwrap();
+        store.snooze_thread(3, wake_at).unwrap();
+        for folder in ["inbox", "archive", "snoozed"] {
+            assert_eq!(
+                search_thread_ids(&store, &format!("in:{folder}")),
+                page(&store, folder),
+                "searching inside {folder} must agree with opening the folder"
+            );
+        }
+        let awake = page(&store, "all")
+            .into_iter()
+            .filter(|id| ![2, 3].contains(id))
+            .collect::<Vec<_>>();
+        for query in ["NOT is:snoozed", "NOT in:snoozed"] {
+            assert_eq!(search_thread_ids(&store, query), awake, "{query}");
+        }
     }
 
     #[test]
@@ -12414,6 +12510,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Filed away"]
         );
+
+        // A refresh may recover the selected thread separately from the page.
+        let selected_in_folder = |folder: &str, hidden_account_ids: Vec<String>| {
+            store
+                .get_thread_summary(ThreadLookupInput {
+                    thread_id: filed.threads[0].id,
+                    account_id: Some("acc-folders".into()),
+                    view: Some("all".into()),
+                    query: None,
+                    timezone_offset_minutes: 0,
+                    container_id: Some(folder.into()),
+                    hidden_account_ids,
+                })
+                .expect("selected row lookup")
+        };
+        assert!(selected_in_folder("Label_17", vec![]).is_some());
+        assert!(selected_in_folder("Label_hidden", vec![]).is_none());
+        assert!(selected_in_folder("Label_17", vec!["acc-folders".into()]).is_none());
 
         // And a folder nothing is filed in is empty rather than everything.
         let empty = store

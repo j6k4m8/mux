@@ -35,10 +35,26 @@ enum Expression {
     Not(Box<Expression>),
 }
 
+impl Expression {
+    fn mentions_trash(&self) -> bool {
+        match self {
+            Self::Field(field, value) => {
+                field == "in" && value.trim().eq_ignore_ascii_case("trash")
+            }
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.mentions_trash() || right.mentions_trash()
+            }
+            Self::Not(child) => child.mentions_trash(),
+            Self::Text(_) => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct CompiledSearch {
     pub clause: String,
     pub parameters: Vec<Value>,
+    pub mentions_trash: bool,
 }
 
 pub fn compile_search(
@@ -52,6 +68,7 @@ pub fn compile_search(
         return Ok(CompiledSearch {
             clause: "1 = 1".into(),
             parameters: Vec::new(),
+            mentions_trash: false,
         });
     }
     let mut parser = Parser {
@@ -70,6 +87,7 @@ pub fn compile_search(
     let mut compiled = CompiledSearch {
         clause: String::new(),
         parameters: Vec::new(),
+        mentions_trash: expression.mentions_trash(),
     };
     compiled.clause = compile_expression(
         &expression,
@@ -314,6 +332,34 @@ fn compile_expression(
     }
 }
 
+const ACTIVE_SNOOZE: &str =
+    "EXISTS (SELECT 1 FROM snoozes s WHERE s.thread_id = e.id AND s.wake_at > ?)";
+
+/// Folder terms in a search and the corresponding mailbox listings must select
+/// the same threads. EXISTS also has a definite false value for never-snoozed mail.
+pub(crate) fn folder_condition(
+    folder: &str,
+    now_ms: i64,
+    parameters: &mut Vec<Value>,
+) -> Option<String> {
+    let condition = match folder {
+        "all" => "e.trashed = 0".into(),
+        "inbox" | "archive" => {
+            parameters.push(Value::Integer(now_ms));
+            let inbox_flag = i64::from(folder == "inbox");
+            format!("(e.trashed = 0 AND e.in_inbox = {inbox_flag} AND NOT {ACTIVE_SNOOZE})")
+        }
+        "snoozed" => {
+            parameters.push(Value::Integer(now_ms));
+            format!("(e.trashed = 0 AND {ACTIVE_SNOOZE})")
+        }
+        "sent" => "(e.trashed = 0 AND e.has_from_me = 1)".into(),
+        "trash" => "e.trashed = 1".into(),
+        _ => return None,
+    };
+    Some(condition)
+}
+
 fn compile_field(
     field: &str,
     value: &str,
@@ -375,7 +421,7 @@ fn compile_field(
             "unstarred" => Ok("e.starred = 0".into()),
             "snoozed" => {
                 parameters.push(Value::Integer(now_ms));
-                Ok("s.wake_at > ?".into())
+                Ok(ACTIVE_SNOOZE.into())
             }
             "sent" | "me" => Ok("e.has_from_me = 1".into()),
             other => Err(format!("Unsupported is: value '{other}'")),
@@ -386,18 +432,8 @@ fn compile_field(
             "link" => Ok("e.has_link = 1".into()),
             other => Err(format!("Unsupported has: value '{other}'")),
         },
-        "in" => match normalized_value.as_str() {
-            "inbox" => Ok("e.in_inbox = 1".into()),
-            "archive" => Ok("e.in_inbox = 0".into()),
-            "sent" => Ok("e.has_from_me = 1".into()),
-            "trash" => Ok("e.trashed = 1".into()),
-            "all" => Ok("1 = 1".into()),
-            "snoozed" => {
-                parameters.push(Value::Integer(now_ms));
-                Ok("s.wake_at > ?".into())
-            }
-            other => Err(format!("Unsupported in: value '{other}'")),
-        },
+        "in" => folder_condition(&normalized_value, now_ms, parameters)
+            .ok_or_else(|| format!("Unsupported in: value '{normalized_value}'")),
         "after" | "before" => {
             let timestamp = parse_date(value, now_ms, timezone_offset_minutes)?;
             parameters.push(Value::Integer(timestamp));
@@ -743,9 +779,9 @@ mod tests {
     }
 
     #[test]
-    fn neutral_all_and_structured_aliases_compile_without_weakening() {
+    fn all_mail_and_structured_aliases_compile_to_their_folder_or_flag() {
         let all = compile_search("in:all", 42).unwrap();
-        assert_eq!(all.clause, "1 = 1");
+        assert_eq!(all.clause, "e.trashed = 0");
         assert!(all.parameters.is_empty());
 
         assert_eq!(
@@ -773,9 +809,12 @@ mod tests {
             compile_search("in:trash", 42).unwrap().clause,
             "e.trashed = 1"
         );
-        for query in ["is:snoozed", "in:snoozed"] {
+        for (query, clause) in [
+            ("is:snoozed", ACTIVE_SNOOZE.to_owned()),
+            ("in:snoozed", format!("(e.trashed = 0 AND {ACTIVE_SNOOZE})")),
+        ] {
             let compiled = compile_search(query, 42).unwrap();
-            assert_eq!(compiled.clause, "s.wake_at > ?");
+            assert_eq!(compiled.clause, clause);
             assert_eq!(compiled.parameters, vec![Value::Integer(42)]);
         }
 
