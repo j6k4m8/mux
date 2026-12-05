@@ -4,7 +4,7 @@ const MAX_BASE64_LENGTH = 4 * Math.ceil(MAX_ATTACHMENT_BYTES / 3);
 /// Revalidates the typed Rust attachment response before allocating its binary
 /// copy. The native boundary is authoritative; this check keeps a compromised
 /// or stale IPC mock from turning an attachment action into an unbounded array.
-export function decodeAttachmentBase64(dataBase64: string, byteLength: number): Uint8Array {
+export function decodeAttachmentBase64(dataBase64: string, byteLength: number): Uint8Array<ArrayBuffer> {
   if (!Number.isInteger(byteLength) || byteLength < 0 || byteLength > MAX_ATTACHMENT_BYTES) {
     throw new Error('Attachment byte length is invalid');
   }
