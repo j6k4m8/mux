@@ -3,6 +3,7 @@
   import { createEventDispatcher, onDestroy } from 'svelte';
   import RecipientField from './RecipientField.svelte';
   import RichEditor from './RichEditor.svelte';
+  import { createDraftAutosave } from './draftAutosave';
   import { normalizeRichHtml, plainTextToRichHtml, richTextToPlain } from './richText';
   import type { AccountSummary, DraftSummary, MessageSummary, OperationSummary, SaveDraftInput, ThreadSummary } from './types';
 
@@ -26,6 +27,9 @@
 
   let currentDraft = draft;
   let editor: RichEditor;
+  let toField: RecipientField;
+  let ccField: RecipientField | undefined;
+  let bccField: RecipientField | undefined;
   let composerDialog: HTMLElement;
   const contextualAccountId = draft?.accountId
     ?? replyThread?.accountId
@@ -43,10 +47,20 @@
   let showCcBcc = Boolean(ccRecipients || bccRecipients);
   let status = draft?.locked ? 'Waiting for send confirmation' : 'Ready';
   let error = '';
-  let dirty = !draft && Boolean(replyThread || forwardThread) && hasContent();
   let sending = false;
-  let saveTimer: number | undefined;
-  let saveInFlight: Promise<DraftSummary> | null = null;
+  $: editingDisabled = sending || Boolean(currentDraft?.locked);
+  const autosave = createDraftAutosave({
+    initiallyDirty: !draft && Boolean(replyThread || forwardThread) && hasContent(),
+    readInput: draftInput,
+    onSaved(saved) {
+      currentDraft = saved;
+      dispatch('saved', saved);
+    },
+    onStatus(message, cause) {
+      status = message;
+      error = cause;
+    }
+  });
 
   function replySubject(value: string): string {
     return /^re:/iu.test(value.trim()) ? value : `Re: ${value}`;
@@ -68,11 +82,7 @@
 
   function markDirty() {
     if (currentDraft?.locked) return;
-    dirty = true;
-    status = 'Unsaved changes';
-    error = '';
-    window.clearTimeout(saveTimer);
-    saveTimer = window.setTimeout(() => void saveNow(), 500);
+    autosave.changed();
   }
 
   function editorChanged(event: CustomEvent<{ html: string; text: string }>) {
@@ -81,18 +91,9 @@
     markDirty();
   }
 
-  async function saveNow(force = false): Promise<DraftSummary | null> {
-    if (currentDraft?.locked) return currentDraft;
-    if (force && hasContent()) dirty = true;
-    window.clearTimeout(saveTimer);
-    if (saveInFlight) {
-      await saveInFlight;
-      return dirty ? saveNow() : currentDraft;
-    }
-    if (!dirty || !hasContent()) return currentDraft;
-    dirty = false;
-    status = 'Saving…';
-    const input: SaveDraftInput = {
+  function draftInput(): SaveDraftInput | null {
+    if (currentDraft?.locked || (!currentDraft && !hasContent())) return null;
+    return {
       id: currentDraft?.id ?? null,
       accountId,
       recipients,
@@ -104,42 +105,30 @@
       replyToThreadId: currentDraft?.replyToThreadId ?? replyThread?.id ?? null,
       expectedRevision: currentDraft?.revision ?? null
     };
-    saveInFlight = invoke<DraftSummary>('save_draft', { input });
-    try {
-      const saved = await saveInFlight;
-      currentDraft = saved;
-      status = 'Saved';
-      error = '';
-      dispatch('saved', saved);
-    } catch (cause) {
-      dirty = true;
-      error = cause instanceof Error ? cause.message : String(cause);
-      status = 'Could not save';
-    } finally {
-      saveInFlight = null;
-    }
-    return dirty && !error ? saveNow() : currentDraft;
   }
 
   async function closeComposer() {
-    if (sending) return;
-    await saveNow();
-    if (!error) dispatch('close');
+    if (sending || !commitRecipients()) return;
+    if (await autosave.flush()) dispatch('close');
+  }
+
+  function commitRecipients(): boolean {
+    return [toField, ccField, bccField].every((field) => field?.commitPending() ?? true);
   }
 
   async function send() {
-    if (sending || currentDraft?.locked) return;
+    if (sending || currentDraft?.locked || !commitRecipients()) return;
     sending = true;
     error = '';
-    const saved = await saveNow(true);
-    if (!saved || error) {
+    const saved = await autosave.flush(true);
+    if (!saved || !currentDraft || !hasContent()) {
       sending = false;
       if (!error) error = 'Add a recipient and message before sending.';
       return;
     }
     try {
       const operation = await invoke<OperationSummary>('queue_send', {
-        draftId: saved.id,
+        draftId: currentDraft.id,
         undoWindowMs: 5_000
       });
       dispatch('queued', operation);
@@ -208,7 +197,7 @@
     }
   }
 
-  onDestroy(() => window.clearTimeout(saveTimer));
+  onDestroy(autosave.cancelTimer);
 </script>
 
 <svelte:window on:keydown={windowKeydown} />
@@ -220,32 +209,32 @@
         <small>{replyThread ? (replyAll ? 'Reply all' : 'Reply') : forwardThread ? 'Forward' : currentDraft ? 'Draft' : 'New message'}</small>
         <h1 id="composer-title">{replyThread?.subject ?? forwardThread?.subject ?? currentDraft?.subject ?? 'Compose'}</h1>
       </div>
-      <button class="icon-button" type="button" aria-label="Save and close" title="Save and close (Esc)" on:click={closeComposer}>×</button>
+      <button class="icon-button" type="button" aria-label="Save and close" title="Save and close (Esc)" disabled={sending} on:click={closeComposer}>×</button>
     </header>
 
     <div class="composer-fields">
       <label>
         <span>From</span>
-        <select bind:value={accountId} disabled={Boolean(currentDraft) || Boolean(replyThread) || Boolean(forwardThread)} on:change={markDirty}>
+        <select bind:value={accountId} disabled={sending || Boolean(currentDraft) || Boolean(replyThread) || Boolean(forwardThread)} on:change={markDirty}>
           {#each accounts as account}
             <option value={account.id}>{account.name} — {account.email}</option>
           {/each}
         </select>
       </label>
-      <RecipientField label="To" value={recipients} disabled={currentDraft?.locked} on:change={(event) => { recipients = event.detail.value; markDirty(); }} />
+      <RecipientField bind:this={toField} label="To" value={recipients} disabled={editingDisabled} on:change={(event) => { recipients = event.detail.value; markDirty(); }} />
       {#if showCcBcc}
-        <RecipientField label="Cc" value={ccRecipients} disabled={currentDraft?.locked} on:change={(event) => { ccRecipients = event.detail.value; markDirty(); }} />
-        <RecipientField label="Bcc" value={bccRecipients} disabled={currentDraft?.locked} on:change={(event) => { bccRecipients = event.detail.value; markDirty(); }} />
+        <RecipientField bind:this={ccField} label="Cc" value={ccRecipients} disabled={editingDisabled} on:change={(event) => { ccRecipients = event.detail.value; markDirty(); }} />
+        <RecipientField bind:this={bccField} label="Bcc" value={bccRecipients} disabled={editingDisabled} on:change={(event) => { bccRecipients = event.detail.value; markDirty(); }} />
       {:else}
         <button class="reveal-recipients" type="button" on:click={() => { showCcBcc = true; }}>Add Cc or Bcc</button>
       {/if}
       <label>
         <span>Subject</span>
-        <input bind:value={subject} disabled={currentDraft?.locked} aria-label="Subject" placeholder="Subject" on:input={markDirty} />
+        <input bind:value={subject} disabled={editingDisabled} aria-label="Subject" placeholder="Subject" on:input={markDirty} />
       </label>
     </div>
 
-    <RichEditor bind:this={editor} value={bodyHtml} disabled={currentDraft?.locked} autofocus on:change={editorChanged} on:escape={closeComposer} />
+    <RichEditor bind:this={editor} value={bodyHtml} disabled={editingDisabled} autofocus on:change={editorChanged} on:escape={closeComposer} on:submit={send} />
 
     <footer>
       <div class="save-status" class:has-error={Boolean(error)}>
@@ -253,13 +242,13 @@
         {#if !error && !currentDraft?.locked}<small>Autosaves as you type</small>{/if}
       </div>
       <div class="composer-actions">
-        {#if quoteSource && !forwardThread}<button type="button" on:click={insertQuote}>Quote original</button>{/if}
-        {#if accounts.find((account) => account.id === accountId)?.signature}<button type="button" on:click={insertSignature}>Signature</button>{/if}
+        {#if quoteSource && !forwardThread}<button type="button" disabled={editingDisabled} on:click={insertQuote}>Quote original</button>{/if}
+        {#if accounts.find((account) => account.id === accountId)?.signature}<button type="button" disabled={editingDisabled} on:click={insertSignature}>Signature</button>{/if}
         {#if currentDraft && !currentDraft.locked}
-          <button class="danger-button" type="button" on:click={removeDraft}>Delete</button>
+          <button class="danger-button" type="button" disabled={sending} on:click={removeDraft}>Delete</button>
         {/if}
-        <button type="button" on:click={closeComposer}>Save & close</button>
-        <button class="send-button" type="button" disabled={sending || currentDraft?.locked} on:click={send}>
+        <button type="button" disabled={sending} on:click={closeComposer}>Save & close</button>
+        <button class="send-button" type="button" disabled={editingDisabled} on:click={send}>
           {sending ? 'Queueing…' : 'Send'} <kbd>⌘↵</kbd>
         </button>
       </div>

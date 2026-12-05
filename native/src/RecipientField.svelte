@@ -9,6 +9,7 @@
 
   const dispatch = createEventDispatcher<{ change: { value: string } }>();
   let input = '';
+  let inputElement: HTMLInputElement;
   let error = '';
   $: tokens = recipientTokens(value);
 
@@ -28,6 +29,12 @@
     return true;
   }
 
+  export function commitPending(): boolean {
+    if (!input.trim() || commit()) return true;
+    inputElement.focus();
+    return false;
+  }
+
   function remove(index: number) {
     if (disabled) return;
     emit(tokens.filter((_, tokenIndex) => tokenIndex !== index));
@@ -35,6 +42,7 @@
 
   function keydown(event: KeyboardEvent) {
     if (disabled) return;
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) return;
     if (['Enter', ',', ';'].includes(event.key) || (event.key === 'Tab' && input.trim())) {
       const committed = commit();
       if (event.key !== 'Tab' || !committed) event.preventDefault();
@@ -54,14 +62,17 @@
       <span class="recipient-chip">{token}<button type="button" aria-label={`Remove ${token}`} disabled={disabled} on:click={() => remove(index)}>×</button></span>
     {/each}
     <input
+      bind:this={inputElement}
       bind:value={input}
       disabled={disabled}
       aria-label={`Add ${label} recipient`}
+      aria-invalid={Boolean(error)}
+      aria-describedby={error ? `recipient-error-${label}` : undefined}
       {placeholder}
       on:keydown={keydown}
       on:blur={() => { if (input.trim()) commit(); }}
       on:input={() => { error = ''; }}
     />
   </div>
-  {#if error}<small role="alert">{error}</small>{/if}
+  {#if error}<small id={`recipient-error-${label}`} role="alert">{error}</small>{/if}
 </label>
