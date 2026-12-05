@@ -4,6 +4,7 @@
   import AttachmentList from './AttachmentList.svelte';
   import Icon from './Icon.svelte';
   import MessageFrame from './MessageFrame.svelte';
+  import { trapModalKeydown } from './modalFocus';
   import { newContentParagraphs, plainTextParagraphs, safeRemoteImageDataUrl } from './richText';
   import type { AttachmentSummary, MessageSummary, RemoteImageContent, RemoteImageSummary } from './types';
 
@@ -52,6 +53,8 @@
   let blockedCounts: Record<number, number> = {};
   let unloadedImageCounts: Record<number, number> = {};
   let domainDialogMessageId: number | null = null;
+  let domainDialogTrigger: HTMLButtonElement | undefined;
+  let domainDialogClose: HTMLButtonElement | undefined;
   const autoRequestedKeys = new Set<string>();
   const MAX_REMOTE_IMAGES_PER_ACTION = 64;
 
@@ -159,10 +162,11 @@
     }
   }
 
-  async function allowDomain(message: MessageSummary, domain: string): Promise<void> {
+  async function allowDomain(message: MessageSummary, domain: string, button: HTMLButtonElement): Promise<void> {
     remoteImageErrors = new Map(remoteImageErrors).set(message.id, '');
     try {
       await invoke('allow_remote_content_domain', { input: { messageId: message.id, domain } });
+      if (document.activeElement === button) domainDialogClose?.focus();
       const nextAllowed = new Map(allowedDomains);
       nextAllowed.set(message.id, new Set(nextAllowed.get(message.id) ?? []).add(domain));
       allowedDomains = nextAllowed;
@@ -172,16 +176,24 @@
     }
   }
 
-  function closeDomainDialog() {
-    domainDialogMessageId = null;
+  async function openDomainDialog(messageId: number, trigger: HTMLButtonElement) {
+    domainDialogTrigger = trigger;
+    domainDialogMessageId = messageId;
+    await tick();
+    domainDialogClose?.focus();
   }
 
-  function handleWindowKeydown(event: KeyboardEvent) {
-    if (domainDialogMessageId !== null && event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closeDomainDialog();
-    }
+  async function closeDomainDialog() {
+    const messageId = domainDialogMessageId;
+    const trigger = domainDialogTrigger;
+    domainDialogMessageId = null;
+    domainDialogTrigger = undefined;
+    await tick();
+    // Loading the last blocked image removes the trigger from the message.
+    const target = trigger?.isConnected ? trigger : document
+      .getElementById(`native-message-${messageId}`)
+      ?.querySelector<HTMLButtonElement>('[data-action="toggle-message"]');
+    target?.focus();
   }
 
   function initials(name: string): string {
@@ -267,8 +279,6 @@
     document.getElementById(`native-message-${unreadMessageId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 </script>
-
-<svelte:window on:keydown={handleWindowKeydown} />
 
 {#if messages.length > 1}
   <nav class="message-rail" aria-label="Jump to a message" data-testid="message-rail">
@@ -381,7 +391,7 @@
                 <button class="remote-resource-icon-button" type="button" title="Always load from sender" aria-label="Always load from sender" disabled={loadingMessageIds.has(message.id)} on:click={() => alwaysLoadFromSender(message)}>♙+</button>
               {/if}
               {#if unloadedImageCounts[message.id] > 0 && uniqueDomains(message).length}
-                <button class="remote-resource-icon-button" type="button" title="See blocked domains" aria-label="See blocked domains" on:click={() => { domainDialogMessageId = message.id; }}>◎</button>
+                <button class="remote-resource-icon-button" type="button" title="See blocked domains" aria-label="See blocked domains" aria-haspopup="dialog" on:click={(event) => openDomainDialog(message.id, event.currentTarget)}>◎</button>
               {/if}
             </div>
           {/if}
@@ -407,10 +417,11 @@
   {@const dialogMessage = messages.find((message) => message.id === domainDialogMessageId)}
   {#if dialogMessage}
     <div class="remote-domain-backdrop" role="presentation" on:click|self={closeDomainDialog}>
-      <div class="remote-domain-dialog" role="dialog" aria-modal="true" aria-labelledby="remote-domain-title" tabindex="-1">
+      <div class="remote-domain-dialog" role="dialog" aria-modal="true" aria-labelledby="remote-domain-title" tabindex="-1"
+        on:keydown|stopPropagation={(event) => trapModalKeydown(event, event.currentTarget, closeDomainDialog)}>
         <header>
           <h2 id="remote-domain-title">Remote content domains</h2>
-          <button type="button" aria-label="Close remote content domains" on:click={closeDomainDialog}>×</button>
+          <button bind:this={domainDialogClose} type="button" aria-label="Close remote content domains" on:click={closeDomainDialog}>×</button>
         </header>
         <div class="remote-domain-list">
           {#each uniqueDomains(dialogMessage) as domain}
@@ -419,7 +430,7 @@
               <button
                 type="button"
                 disabled={allowedDomains.get(dialogMessage.id)?.has(domain) ?? false}
-                on:click={() => allowDomain(dialogMessage, domain)}
+                on:click={(event) => allowDomain(dialogMessage, domain, event.currentTarget)}
               >{allowedDomains.get(dialogMessage.id)?.has(domain) ? 'Allowed' : 'Allow'}</button>
             </div>
           {/each}

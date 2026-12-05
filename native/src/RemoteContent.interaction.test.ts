@@ -1,6 +1,7 @@
 import { mockIPC } from '@tauri-apps/api/mocks';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { describe, expect, test } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, test, vi } from 'vitest';
 import ThreadConversation from './ThreadConversation.svelte';
 import { resolveRemoteImages } from './messageFrame';
 import type { MessageSummary, RemoteImageSummary } from './types';
@@ -151,6 +152,54 @@ describe('remote image privacy controls', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Load images' }));
     expect((await screen.findByRole('alert')).textContent).toBe('Some images could not be loaded.');
     expect(framedImages(container)).toHaveLength(1);
+  });
+
+  test('the domain dialog owns keyboard focus and returns it to the message', async () => {
+    const user = userEvent.setup();
+    render(ThreadConversation, { messages: [message([remoteImage(7, 'images.example')])] });
+    await unfold();
+    const trigger = screen.getByRole('button', { name: 'See blocked domains' });
+    await user.click(trigger);
+    const dialog = within(screen.getByRole('dialog', { name: 'Remote content domains' }));
+    const first = dialog.getByRole('button', { name: 'Close remote content domains' });
+    const last = dialog.getByRole('button', { name: 'Close' });
+    expect(document.activeElement).toBe(first);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(last);
+    await user.tab();
+    expect(document.activeElement).toBe(first);
+
+    const mailboxKeydown = vi.fn();
+    window.addEventListener('keydown', mailboxKeydown);
+    try {
+      await user.keyboard('{Meta>}k{/Meta}{Escape}');
+      expect(mailboxKeydown).not.toHaveBeenCalled();
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      window.removeEventListener('keydown', mailboxKeydown);
+    }
+  });
+
+  test('closing after allowing the last domain returns focus to the message header', async () => {
+    mockIPC((command, payload) => {
+      if (command === 'allow_remote_content_domain') return;
+      if (command === 'load_remote_image') {
+        const { input } = payload as { input: { messageId: number; resourceId: number } };
+        return { ...input, dataUrl: pngData };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    const user = userEvent.setup();
+    render(ThreadConversation, { messages: [message([remoteImage(7, 'images.example')])] });
+    await unfold();
+    await user.click(screen.getByRole('button', { name: 'See blocked domains' }));
+    const dialog = within(screen.getByRole('dialog'));
+    await user.click(dialog.getByRole('button', { name: /^Allow/u }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'See blocked domains' })).toBeNull());
+    expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true);
+    await user.click(dialog.getByRole('button', { name: 'Close' }));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Collapse message from Alice Example' }));
   });
 
   test('persists sender and exact-domain choices only through their typed commands', async () => {
