@@ -4,6 +4,17 @@ Mux is a local-first desktop mail client: a Tauri 2 shell, a Svelte interface, a
 
 The interface reads the local SQLite projection and nothing else, so ordinary navigation never waits on the network. A background worker syncs each account on its own cadence and pushes changes back out; the mailbox re-reads when it hears the `mux://mailbox-changed` event.
 
+## The demo mailbox
+
+[![The Mux inbox on macOS, with a four-message conversation open beside the thread list and a quick reply underneath.](website/images/mux-desktop.jpg)](docs/screenshots/mux-desktop.png)
+
+<p>
+  <a href="docs/screenshots/mux-narrow.png"><img src="website/images/mux-narrow.jpg" width="30%" alt="A narrow Mux window showing the same four inbox conversations in a single column."></a>
+  <a href="docs/screenshots/mux-blocked.png"><img src="website/images/mux-blocked.jpg" width="65%" alt="A bike shop receipt in the reader, with two remote items blocked and a Load images button."></a>
+</p>
+
+Narrow windows give the inbox a single column. In the reader, you can read a receipt and decide whether to load its remote images.
+
 ## Run it on macOS
 
 Requirements: Node.js 22.13 or newer, Rust stable, and the Xcode command line tools.
