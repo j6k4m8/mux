@@ -10,7 +10,6 @@ import {
   searchSegments,
   searchSuggestions,
   searchTerms,
-  searchViewFor,
   viewScopeTerm
 } from './searchQuery';
 
@@ -154,12 +153,12 @@ test('field terms are read back out of the text, quotes and all', () => {
   assert.deepEqual(searchTerms('in:'), []);
 });
 
-test('only a query asking for trash is run against trash', () => {
-  assert.equal(searchViewFor('in:inbox budget'), 'all');
-  assert.equal(searchViewFor('budget'), 'all');
-  assert.equal(searchViewFor(''), 'all');
-  assert.equal(searchViewFor('in:trash budget'), 'trash');
-  assert.equal(searchViewFor('IN:TRASH'), 'trash');
+test('the results heading names a folder only when its term limits the results', () => {
+  assert.equal(searchScopeView('IN:TRASH AND budget', 'all'), 'trash');
+  assert.equal(searchScopeView('NOT in:trash', 'trash'), null);
+  assert.equal(searchScopeView('in:trash OR in:inbox', 'inbox'), null);
+  assert.equal(searchScopeView('(in:trash OR is:starred)', 'trash'), null);
+  assert.equal(searchScopeView('subject:"NOT in:trash"', 'inbox'), 'all');
 });
 
 test('a box holding only the seeded scope has not narrowed anything', () => {

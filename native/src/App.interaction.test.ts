@@ -12,11 +12,15 @@ import type {
   DraftHeaderSummary,
   MailboxBootstrap,
   MessagePage,
+  MessagePageInput,
   MessageSummary,
   OperationActivitySummary,
   SaveDraftInput,
+  SearchInput,
   SearchPage,
+  ThreadLookupInput,
   ThreadPage,
+  ThreadPageInput,
   ThreadSummary
 } from './types';
 
@@ -140,6 +144,8 @@ type MailboxIpcOptions = {
   operations?: OperationActivitySummary[];
   setAccountColor?: (accountId: string, color: string) => void | Promise<void>;
   syncAccountNow?: (accountId: string) => number;
+  messagePage?: (input: MessagePageInput, page: MessagePage) => MessagePage;
+  inFolder?: (thread: ThreadSummary, folder: string) => boolean;
 };
 
 function installMailboxIpc(draftLoader?: DraftLoader, options: MailboxIpcOptions = {}): IpcCall[] {
@@ -150,6 +156,10 @@ function installMailboxIpc(draftLoader?: DraftLoader, options: MailboxIpcOptions
   const fixtureMailbox = options.accounts
     ? { ...mailbox, accounts: options.accounts }
     : mailbox;
+  function visibleRows(scope: Pick<ThreadPageInput, 'hiddenAccountIds' | 'containerId'>) {
+    return threads.filter((row) => !scope.hiddenAccountIds.includes(row.accountId)
+      && (!scope.containerId || !options.inFolder || options.inFolder(row, scope.containerId)));
+  }
   mockIPC((command, payload) => {
     calls.push({ command, payload });
     if (command === 'gmail_oauth_begin') {
@@ -184,14 +194,16 @@ function installMailboxIpc(draftLoader?: DraftLoader, options: MailboxIpcOptions
         : { ...fixtureMailbox, accounts };
     }
     if (command === 'list_threads') {
+      const { input } = payload as { input: ThreadPageInput };
       return {
-        threads: accountRemoved ? [] : threads,
+        threads: accountRemoved ? [] : visibleRows(input),
         hasMore: false,
         nextCursor: null
       } satisfies ThreadPage;
     }
     if (command === 'get_thread_messages') {
-      const threadId = Number((payload as { input: { threadId: number } }).input.threadId);
+      const { input } = payload as { input: MessagePageInput };
+      const threadId = input.threadId;
       const pageMessages = threadId === 1 ? messages : [
         {
           ...messages[0],
@@ -204,7 +216,7 @@ function installMailboxIpc(draftLoader?: DraftLoader, options: MailboxIpcOptions
           bodyHtml: '<p>The final checklist is ready.</p>'
         }
       ];
-      return {
+      const page = {
         messages: pageMessages,
         attachments: [],
         invitation: threadId === 1 ? {
@@ -223,13 +235,15 @@ function installMailboxIpc(draftLoader?: DraftLoader, options: MailboxIpcOptions
         hasMore: false,
         nextCursor: null
       } satisfies MessagePage;
+      return options.messagePage ? options.messagePage(input, page) : page;
     }
     if (command === 'search_threads') {
-      return { rows: threads, hasMore: false, nextCursor: null } satisfies SearchPage;
+      const { input } = payload as { input: SearchInput };
+      return { rows: visibleRows(input), hasMore: false, nextCursor: null } satisfies SearchPage;
     }
     if (command === 'get_thread_summary') {
-      const threadId = Number((payload as { input: { threadId: number } }).input.threadId);
-      return threads.find((thread) => thread.id === threadId) ?? null;
+      const { input } = payload as { input: ThreadLookupInput };
+      return visibleRows(input).find((row) => row.id === input.threadId) ?? null;
     }
     if (command === 'get_draft') {
       const draftId = String((payload as { draftId: string }).draftId);
@@ -749,11 +763,13 @@ describe('production mailbox interactions', () => {
     });
   });
 
-  test('the message rail offers one jump target per message', async () => {
+  test('disabling rail previews keeps an accessible jump target for each message', async () => {
+    window.localStorage.setItem('mux-appearance', JSON.stringify({ railPreview: false }));
     await renderMailbox();
     const rail = await waitFor(() => screen.getByTestId('message-rail'));
     // Thread 1 has two messages, and the removed Newest button must not return.
     expect(within(rail).getAllByRole('button')).toHaveLength(2);
+    expect(within(rail).getByRole('button', { name: /Message 1 of 2 from Alice/ }).hasAttribute('title')).toBe(false);
     expect(document.querySelector('[data-action="jump-newest"]')).toBeNull();
   });
 
@@ -1299,7 +1315,10 @@ describe('production mailbox interactions', () => {
       collapsed: false,
       openFolderAccounts: [account.id]
     }));
-    const { calls, user } = await renderMailbox();
+    const calls = installMailboxIpc();
+    const user = userEvent.setup();
+    render(App);
+    await screen.findByText('No conversations here');
     await user.click(document.querySelector<HTMLButtonElement>('[data-action="select-account"]')!);
     await user.keyboard('{Meta>},{/Meta}');
     const settings = screen.getByTestId('settings-screen');
@@ -1416,6 +1435,74 @@ describe('production mailbox interactions', () => {
     expect(alice.querySelector('.message-body')).toBeNull();
   });
 
+  test('a failed conversation refresh keeps the expanded message and inline reply through retry', async () => {
+    let fail = false;
+    const { calls, user } = await renderMailbox(undefined, {
+      messagePage: (_input, page) => {
+        if (fail) throw new Error('Local read interrupted');
+        return page;
+      }
+    });
+    await user.click(screen.getByRole('button', { name: 'Expand message from Jordan Matelsky' }));
+    const frame = screen.getByTitle('Message from Jordan Matelsky');
+    const reply = screen.getByTestId('inline-reply');
+    fail = true;
+    await reloadMailbox(calls);
+    const alert = within(screen.getByTestId('reader')).getByRole('alert');
+    expect(alert.textContent).toContain('Local read interrupted');
+    expect(screen.queryByTitle('Message from Jordan Matelsky')).toBe(frame);
+    expect(screen.queryByTestId('inline-reply')).toBe(reply);
+    fail = false;
+    const before = calls.length;
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.queryByText('Local read interrupted')).toBeNull());
+    expect(calls.slice(before)).toEqual([
+      { command: 'get_thread_messages', payload: { input: { threadId: 1, cursor: null, limit: 50 } } }
+    ]);
+    expect(screen.getByTitle('Message from Jordan Matelsky')).toBe(frame);
+    expect(screen.getByTestId('inline-reply')).toBe(reply);
+  });
+
+  test('a failed older message page retries its continuation cursor', async () => {
+    const recent = Array.from({ length: 50 }, (_, index) => ({ ...messages[0], id: 100 + index }));
+    let fail = true;
+    const { calls, user } = await renderMailbox(undefined, {
+      messagePage: (input, page) => {
+        if (!input.cursor) return { ...page, messages: recent, hasMore: true, nextCursor: 'older' };
+        if (fail) throw new Error('Could not read older page');
+        return { ...page, messages: [{ ...messages[0], id: 99 }] };
+      }
+    });
+    await user.click(screen.getByRole('button', { name: 'Show older' }));
+    const alert = await within(screen.getByTestId('reader')).findByRole('alert');
+    expect(alert.textContent).toContain('Could not read older page');
+    expect(document.querySelectorAll('.message-card')).toHaveLength(50);
+    fail = false;
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(document.querySelectorAll('.message-card')).toHaveLength(51));
+    expect(calls.filter((call) => call.command === 'get_thread_messages')
+      .map((call) => (call.payload as { input: MessagePageInput }).input.cursor)).toEqual([null, 'older', 'older']);
+  });
+
+  test('retrying a newly selected conversation never shows mail from the previous thread', async () => {
+    let fail = true;
+    const { user } = await renderMailbox(undefined, {
+      messagePage: (input, page) => {
+        if (input.threadId === 2 && fail) throw new Error('Conversation unavailable');
+        return page;
+      }
+    });
+    await user.click(screen.getAllByTestId('thread-row')[1]);
+    const reader = within(screen.getByTestId('reader'));
+    const alert = await reader.findByRole('alert');
+    expect(reader.queryByRole('button', { name: /Expand message/u })).toBeNull();
+    expect(reader.queryByTestId('inline-reply')).toBeNull();
+    fail = false;
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(await reader.findByRole('button', { name: 'Expand message from Dana Example' })).toBeTruthy();
+    expect(reader.queryByRole('button', { name: 'Expand message from Alice Example' })).toBeNull();
+  });
+
   test('a message that arrives while the thread is open comes in unfolded', async () => {
     await renderMailbox();
     expect(document.querySelectorAll('.message-card.is-collapsed')).toHaveLength(2);
@@ -1481,6 +1568,7 @@ describe('production mailbox interactions', () => {
   });
 
   test('an account folder is listed, opens on its own, and is a jump target', async () => {
+    const folderMembers = new Set(threads.map((row) => row.id));
     mailbox.containers.push({
       accountId: account.id,
       remoteId: 'Label_17',
@@ -1491,7 +1579,9 @@ describe('production mailbox interactions', () => {
       total: 3
     });
     try {
-      const { calls, user } = await renderMailbox();
+      const { calls, user } = await renderMailbox(undefined, {
+        inFolder: (row, folder) => folder === 'Label_17' && folderMembers.has(row.id)
+      });
       const navigation = screen.getByTestId('mailbox-navigation');
       // Folders are folded away under the account they belong to: an account
       // can have a great many, and the fixed views are what the rail is for.
@@ -1511,6 +1601,13 @@ describe('production mailbox interactions', () => {
       });
       expect(folder.classList.contains('is-active')).toBe(true);
       expect(within(screen.getByTestId('thread-list-header')).getByRole('heading').textContent).toBe('Zoomie Cycle');
+
+      folderMembers.delete(threads[0].id);
+      await reloadMailbox(calls);
+      expect(calls.filter((call) => call.command === 'get_thread_summary').at(-1)?.payload).toMatchObject({
+        input: { threadId: threads[0].id, accountId: account.id, containerId: 'Label_17', hiddenAccountIds: [] }
+      });
+      expect(screen.getByTestId('reader-subject').textContent).toBe(threads[1].subject);
 
       // Leaving for a fixed view takes the folder scope with it.
       await user.click(within(navigation).getByRole('button', { name: /Inbox/u }));
@@ -1622,6 +1719,29 @@ describe('production mailbox interactions', () => {
     expect(heading.querySelector('small')?.textContent).toBe('All accounts');
     expect(topbar.querySelector('small')?.textContent).toBe('All mail');
     expect(within(heading).getByRole('heading').textContent).toBe('All mail');
+  });
+
+  test('updates a smart view when account visibility changes and restores the mailbox on clear', async () => {
+    const { calls, user } = await renderMailbox();
+    await user.click(screen.getByTitle('Unread conversations'));
+    const toggle = document.querySelector<HTMLButtonElement>('[data-action="toggle-account-visibility"]')!;
+    await user.click(toggle);
+    await screen.findByText('No matching conversations');
+    expect(calls.filter((entry) => entry.command === 'search_threads').at(-1)?.payload).toMatchObject({
+      input: { query: 'is:unread', hiddenAccountIds: [account.id] }
+    });
+
+    await user.click(toggle);
+    await screen.findByTestId('reader-subject');
+    const before = calls.length;
+    await user.click(screen.getByRole('button', { name: 'Clear search' }));
+    const search = screen.getByRole('combobox', { name: 'Search mail' }) as HTMLInputElement;
+    expect(search.value).toBe('');
+    expect(document.activeElement).toBe(search);
+    await waitFor(() => expect(screen.getAllByTestId('thread-row')).toHaveLength(2));
+    expect(calls.slice(before).find((entry) => entry.command === 'list_threads')?.payload).toMatchObject({
+      input: { view: 'all', hiddenAccountIds: [] }
+    });
   });
 
   test('the smart views fold away, and the rail remembers that they did', async () => {
@@ -1784,7 +1904,7 @@ describe('production mailbox interactions', () => {
     await user.keyboard('budget');
     await waitFor(() => {
       const request = calls.filter((call) => call.command === 'search_threads').at(-1);
-      expect(request?.payload).toMatchObject({ input: { query: 'in:inbox budget', view: 'all' } });
+      expect(request?.payload).toMatchObject({ input: { query: 'in:inbox budget', view: 'query' } });
     });
 
     // Take the scope away and the same words cover the whole account.
@@ -1792,7 +1912,7 @@ describe('production mailbox interactions', () => {
     await user.keyboard('budget');
     await waitFor(() => {
       const request = calls.filter((call) => call.command === 'search_threads').at(-1);
-      expect(request?.payload).toMatchObject({ input: { query: 'budget', view: 'all' } });
+      expect(request?.payload).toMatchObject({ input: { query: 'budget', view: 'query' } });
     });
   });
 

@@ -76,11 +76,14 @@ The shortcut sheet is generated from the same table the dispatcher reads, so it 
 ```text
 from:jane@example.com after:2026-08-01 is:unread
 subject:"architecture review" has:attachment
-(category:Work OR category:Finance) -is:starred
+(category:Work OR category:Finance) NOT is:starred
 has:invite in:all
+in:inbox OR in:trash
 ```
 
 The fields are `from`, `to`, `subject`, `account`, `in`, `label`, `category`, `is`, `has`, `after`, `before`, `date`, `filename`, and `domain`. Input length, token count, nesting, page size, and date parsing are all bounded before anything is compiled to SQL, and values stay bound parameters.
+
+Search normally excludes Trash. Include `in:trash` in the expression to search there. For example, `in:inbox OR in:trash` searches both folders. Snoozed conversations stay out of Inbox and Archive searches until their wake time.
 
 ## Verify it
 

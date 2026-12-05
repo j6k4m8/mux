@@ -53,7 +53,7 @@
     watchSystemTheme
   } from './theme';
   import type { ThemePreference } from './theme';
-  import { searchIsNarrowed, searchScopeView, searchViewFor, viewScopeTerm } from './searchQuery';
+  import { searchIsNarrowed, searchScopeView, viewScopeTerm } from './searchQuery';
   import { operationTitle, queueBadgeCount } from './syncStatus';
   import {
     confirmationNotice,
@@ -129,6 +129,7 @@
   let threadCursor: string | null = null;
   let threadHasMore = false;
   let threadLoading = false;
+  let threadPageLoaded = false;
   let threadError = '';
   let threadRequest = 0;
   let threadRenderStart = 0;
@@ -139,7 +140,7 @@
   let messageCursor: string | null = null;
   let messageHasMore = false;
   let messageLoading = false;
-  let messageError = '';
+  let messageError: { detail: string; older: boolean; minimumRows: number } | null = null;
   let messageRequest = 0;
   let loadedThreadId: number | null = null;
   let filter = '';
@@ -278,9 +279,9 @@
   $: headerScope = headerAccountId === null
     ? { name: 'All accounts', email: 'All accounts' }
     : mailbox?.accounts.find((account) => account.id === headerAccountId) ?? { name: headerAccountId, email: headerAccountId };
-  $: headerTitle = isSearching && !selectedSmartView
-    ? `Search ${VIEW_TITLES[searchScopeView(filter, selectedView)].toLocaleLowerCase()}`
-    : viewTitle;
+  $: searchScope = searchScopeView(filter, selectedView);
+  $: searchTitle = searchScope ? `Search ${VIEW_TITLES[searchScope].toLocaleLowerCase()}` : 'Search results';
+  $: headerTitle = isSearching && !selectedSmartView ? searchTitle : viewTitle;
   $: selectedCounts = mailbox?.viewCounts.find((counts) =>
     counts.accountId === selectedAccount
   ) ?? {
@@ -431,7 +432,10 @@
     // A visibility change re-scopes the cursor, so restart the page.
     clearThreadPage();
     resetSearch();
-    if (selectedView !== 'drafts') void loadThreads(false, true);
+    if (selectedView !== 'drafts') {
+      if (isSearching) void runSearch(false);
+      else void loadThreads(false, true);
+    }
   }
 
   function persistHiddenAccounts() {
@@ -810,7 +814,7 @@
       if (selectedView === 'drafts') {
         clearThreadPage();
       } else {
-        await loadThreads(false, initial, !isSearching, threadWindowSize, messageWindowSize);
+        await loadThreads(false, initial, threadWindowSize, messageWindowSize);
         if (request !== bootstrapRequest) return;
         if (isSearching) await runSearch(false, searchWindowSize, messageWindowSize);
       }
@@ -822,12 +826,6 @@
     }
   }
 
-  function mergeById<T extends { id: number | string }>(current: T[], incoming: T[]): T[] {
-    const rows = new Map(current.map((row) => [row.id, row]));
-    for (const row of incoming) rows.set(row.id, row);
-    return [...rows.values()];
-  }
-
   function clearMessages() {
     window.clearTimeout(focusedReadTimer);
     messageRequest += 1;
@@ -837,7 +835,7 @@
     messageCursor = null;
     messageHasMore = false;
     messageLoading = false;
-    messageError = '';
+    messageError = null;
     loadedThreadId = null;
     replyDraftRequest += 1;
     replyDraft = null;
@@ -848,6 +846,7 @@
 
   function clearThreadPage() {
     threadRequest += 1;
+    threadPageLoaded = false;
     threads = [];
     threadCursor = null;
     threadHasMore = false;
@@ -862,7 +861,6 @@
   async function loadThreads(
     append: boolean,
     initial = false,
-    selectAfterLoad = true,
     minimumRows = 50,
     detailMinimumRows = 50
   ) {
@@ -871,7 +869,7 @@
     const accountId = selectedAccount;
     const view = selectedView;
     const containerId = selectedContainer?.remoteId ?? null;
-    const requiredThreadId = !initial && selectAfterLoad ? selectedThreadId : null;
+    const requiredThreadId = !initial && !isSearching ? selectedThreadId : null;
     const isCurrent = () => request === threadRequest
       && selectedAccount === accountId
       && selectedView === view
@@ -909,6 +907,8 @@
             threadId: Number(id),
             accountId,
             view,
+            containerId,
+            hiddenAccountIds: input.hiddenAccountIds,
             query: '',
             timezoneOffsetMinutes: -new Date().getTimezoneOffset()
           };
@@ -919,6 +919,7 @@
       });
       if (!restored) return;
       threads = restored.rows;
+      threadPageLoaded = true;
       threadRenderStart = mailboxWindowStartForIndex(
         Math.max(0, threads.findIndex((thread) => thread.id === selectedThreadId)),
         threads.length,
@@ -926,7 +927,7 @@
       );
       threadCursor = restored.nextCursor;
       threadHasMore = restored.hasMore;
-      if (!append && selectAfterLoad) {
+      if (!append && !isSearching) {
         const selected = !initial ? threads.find((thread) => thread.id === selectedThreadId) : undefined;
         const next = selected ?? threads[0] ?? null;
         selectedThreadId = next?.id ?? null;
@@ -949,18 +950,15 @@
       limit: 50
     };
     messageLoading = true;
-    messageError = '';
-    if (!older) {
-      // Re-reading the thread already on screen must not blank it. Clearing
-      // here swaps in the loading placeholder and rebuilds the conversation
-      // underneath it, which reloads every message body the reader is looking
-      // at — and a background sync re-reads the open thread constantly.
-      if (loadedThreadId !== thread.id) {
-        selectedMessages = [];
-        selectedAttachments = [];
-        loadedThreadId = null;
-        replyDraftThreadId = null;
-      }
+    messageError = null;
+    // A same-thread refresh replaces its rows and continuation cursor together
+    // only after the complete local read succeeds.
+    if (!older && loadedThreadId !== thread.id) {
+      selectedMessages = [];
+      selectedAttachments = [];
+      selectedInvitation = null;
+      loadedThreadId = null;
+      replyDraftThreadId = null;
       messageCursor = null;
       messageHasMore = false;
     }
@@ -994,12 +992,8 @@
       loadedThreadId = thread.id;
       if (!older) await loadReplyDraft(thread.id);
     } catch (cause) {
-      if (request !== messageRequest) return;
-      messageError = cause instanceof Error ? cause.message : String(cause);
-      if (!older) {
-        loadedThreadId = null;
-        replyDraftThreadId = null;
-      }
+      if (request !== messageRequest || selectedThreadId !== thread.id) return;
+      messageError = { detail: cause instanceof Error ? cause.message : String(cause), older, minimumRows };
     } finally {
       if (request === messageRequest) messageLoading = false;
     }
@@ -1105,6 +1099,10 @@
 
   function restoreThreadSelection() {
     if (selectedView === 'drafts') return;
+    if (!threadPageLoaded) {
+      if (!threadLoading) void loadThreads(false, true);
+      return;
+    }
     const thread = threads.find((row) => row.id === selectedThreadId) ?? threads[0] ?? null;
     if (thread) selectThread(thread, false);
     else clearMessages();
@@ -1131,10 +1129,8 @@
 
   async function runSearch(append: boolean, minimumRows = 50, detailMinimumRows = 50) {
     if (!searchIsNarrowed(filter, selectedView) || selectedView === 'drafts') return;
-    // The query carries its own scope now, so the search covers the account and
-    // the terms in the box do the narrowing. Trash is the one mailbox "all"
-    // leaves out, so a query asking for it is run against trash instead.
-    const view = searchViewFor(filter);
+    // The native parser resolves the whole expression, including OR and negated folders.
+    const view = 'query';
     const request = ++searchRequest;
     searching = true;
     searchError = '';
@@ -1150,8 +1146,7 @@
     const requiredThreadId = selectedThreadId;
     const isCurrent = () => request === searchRequest
       && filter.trim() === input.query
-      && selectedAccount === input.accountId
-      && searchViewFor(filter) === input.view;
+      && selectedAccount === input.accountId;
     try {
       const page = await collectPagedWindow({
         minimumRows: append ? searchRows.length + 50 : minimumRows,
@@ -1175,6 +1170,7 @@
             threadId: Number(id),
             accountId: input.accountId,
             view,
+            hiddenAccountIds: input.hiddenAccountIds,
             query: input.query,
             timezoneOffsetMinutes: input.timezoneOffsetMinutes
           };
@@ -2069,7 +2065,7 @@
                 {:else if searchError}
                   <div class="empty search-state has-error" role="alert"><strong>Search needs attention</strong><span>{searchError}</span></div>
                 {:else}
-                  <div class="empty"><strong>No {headerTitle.toLocaleLowerCase()} mail</strong><span>{filter ? 'Try a broader search.' : 'Choose another mailbox or account.'}</span></div>
+                  <div class="empty"><strong>{isSearching ? 'No matching conversations' : 'No conversations here'}</strong><span>{isSearching ? 'Try a broader search.' : 'Choose another mailbox or account.'}</span></div>
                 {/if}
               {/each}
               {/key}
@@ -2129,16 +2125,19 @@
                 <p>{selectedThread.participants} · {selectedThread.messageCount} {selectedThread.messageCount === 1 ? 'message' : 'messages'} · {accountFor(selectedThread.accountId)?.name}</p>
               </div>
 
-              {#if messageLoading && loadedThreadId !== selectedThread.id}
-                <div class="empty search-state"><strong>Loading conversation</strong><span>Reading messages from the local store.</span></div>
-              {:else if messageError && loadedThreadId !== selectedThread.id}
-                <div class="empty search-state has-error" role="alert"><strong>Conversation needs attention</strong><span>{messageError}</span></div>
-              {:else}
-                {#if messageHasMore && !messageLoading}
+              {#if messageError}
+                {@const failure = messageError}
+                <div class="reader-load-error" role="alert">
+                  <span>
+                    <strong>{failure.older ? 'Older messages could not load.' : loadedThreadId === selectedThread.id ? 'Conversation could not refresh.' : 'Conversation could not load.'}</strong>
+                    {failure.detail}
+                  </span>
+                  <button type="button" on:click={() => loadThreadMessages(selectedThread, failure.older, failure.minimumRows)}>Retry</button>
+                </div>
+              {/if}
+              {#if loadedThreadId === selectedThread.id}
+                {#if messageHasMore && !messageLoading && !messageError?.older}
                   <button class="search-more" type="button" title="Load more" on:click={() => loadThreadMessages(selectedThread, true)}>Show older</button>
-                {/if}
-                {#if messageError}
-                  <div class="empty search-state has-error" role="alert"><strong>Older messages could not load</strong><span>{messageError}</span></div>
                 {/if}
 
                 {#if selectedInvitation}
@@ -2168,15 +2167,18 @@
                     messages={selectedMessages}
                     attachments={selectedAttachments}
                     accountColor={accountFor(selectedThread.accountId)?.color}
+                    railPreview={appearance.railPreview}
                     threadUnread={selectedThread.unread}
                   />
                 {/key}
+              {:else if messageLoading}
+                <div class="empty search-state"><strong>Loading conversation</strong><span>Reading messages from the local store.</span></div>
               {/if}
             </div>
             {#if loadedThreadId === selectedThread.id && !replyDraftLoading}
               <footer class="quick-reply-host" data-testid="inline-reply">
                 {#if replyDraftError && selectedReplyDraftHeader}
-                  <div class="reply-draft-error" role="alert">
+                  <div class="reader-load-error" role="alert">
                     <span>Saved reply could not load: {replyDraftError}</span>
                     <button type="button" on:click={() => loadReplyDraft(selectedThread.id)}>Try again</button>
                   </div>

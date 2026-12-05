@@ -199,10 +199,9 @@ export type ThreadPage = {
   nextCursor: string | null;
 };
 
-export type ThreadLookupInput = {
+export type ThreadLookupInput = Pick<ThreadPageInput, 'accountId' | 'containerId' | 'hiddenAccountIds'> & {
   threadId: number;
-  accountId: string | null;
-  view: 'all' | 'inbox' | 'archive' | 'starred' | 'snoozed' | 'sent' | 'trash';
+  view: ThreadPageInput['view'] | 'query';
   query: string;
   timezoneOffsetMinutes: number;
 };
@@ -224,7 +223,7 @@ export type MessagePage = {
 export type SearchInput = {
   query: string;
   accountId: string | null;
-  view: 'all' | 'inbox' | 'archive' | 'starred' | 'snoozed' | 'sent' | 'trash' | 'drafts';
+  view: MailboxView | 'query';
   cursor: string | null;
   limit: number;
   timezoneOffsetMinutes: number;

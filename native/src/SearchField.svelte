@@ -104,9 +104,20 @@
   /// what the label element used to do for free.
   function focusFromChrome(event: MouseEvent) {
     const target = event.target as HTMLElement | null;
-    if (!target || target === input || target.closest('.search-suggestions')) return;
+    if (!target || target === input || target.closest('button, .search-suggestions')) return;
     event.preventDefault();
     input?.focus();
+  }
+
+  async function clearQuery() {
+    input?.focus();
+    value = '';
+    caret = 0;
+    index = -1;
+    open = false;
+    await tick();
+    syncScroll();
+    oninput();
   }
 
   function forget(suggestion: SearchSuggestion) {
@@ -150,7 +161,7 @@
     }
     // Tab completes what is being typed. With nothing typed there is nothing to
     // complete, and Tab belongs to the browser.
-    if (event.key === 'Tab') {
+    if (event.key === 'Tab' && !event.shiftKey) {
       const target = index >= 0 && suggestions[index]?.kind !== 'save' ? index : firstCompletion;
       if (!open || target < 0 || !activeWordAt(value, caret)) return;
       event.preventDefault();
@@ -197,7 +208,11 @@
       on:blur={() => { open = false; }}
     />
   </div>
-  {#if hint}<kbd>{hint}</kbd>{/if}
+  {#if value.trim() && value.trim() !== seed}
+    <button type="button" class="search-clear" aria-label="Clear search" title="Clear search" on:click={clearQuery}>×</button>
+  {:else if hint}
+    <kbd>{hint}</kbd>
+  {/if}
 
   {#if open && suggestions.length}
     <div id="search-suggestions" class="search-suggestions" role="listbox" aria-label="Search suggestions" data-testid="search-suggestions">

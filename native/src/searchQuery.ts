@@ -134,8 +134,7 @@ export function searchSegments(input: string): SearchSegment[] {
 /// The field terms a query carries, unquoted and lowercased. Reading them back
 /// out of the text is what lets the mailbox scope a search with a term the
 /// reader can see — and delete.
-export function searchTerms(input: string): Array<{ field: SearchFieldName; value: string }> {
-  const tokens = lexSearchQuery(input);
+export function searchTerms(input: string, tokens = lexSearchQuery(input)): Array<{ field: SearchFieldName; value: string }> {
   const terms: Array<{ field: SearchFieldName; value: string }> = [];
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
@@ -180,26 +179,19 @@ export function searchIsNarrowed(query: string, view: MailboxView): boolean {
   return Boolean(trimmed) && trimmed !== viewScopeTerm(view);
 }
 
-/// Which mailbox the native side should search, given a query that carries its
-/// own scope. Everything except trash lives under "all", so the query's own
-/// terms do the narrowing; trash is the one view "all" excludes outright, so a
-/// query asking for it has to be run against trash instead.
-export function searchViewFor(input: string): Extract<MailboxView, 'all' | 'trash'> {
-  return searchTerms(input).some((term) => term.field === 'in' && term.value === 'trash')
-    ? 'trash'
-    : 'all';
-}
-
-/// The mailbox a search still covers, which is what a heading over the results
-/// has to name. The seeded scope is what keeps a search inside the view it
-/// started from, so that view holds only while the term is in the box; once it
-/// has been deleted the results are as wide as the native side runs them.
-/// Drafts are the exception: they are never searched, only filtered in place.
-export function searchScopeView(query: string, view: MailboxView): MailboxView {
+/// Use a folder heading when its term is required. For a disjunction or
+/// negation, a generic results heading lets the native expression define scope.
+export function searchScopeView(query: string, view: MailboxView): MailboxView | null {
   if (view === 'drafts') return view;
+  const tokens = lexSearchQuery(query);
+  const ambiguousScope = tokens.some((token) =>
+    token.kind === 'operator' && query.slice(token.start, token.end).toLowerCase() !== 'and'
+  );
+  if (ambiguousScope) return null;
+  const terms = searchTerms(query, tokens);
   const scope = viewScopeTerm(view);
-  if (scope && searchTerms(query).some((term) => `${term.field}:${term.value}` === scope)) return view;
-  return searchViewFor(query);
+  if (scope && terms.some((term) => `${term.field}:${term.value}` === scope)) return view;
+  return terms.some((term) => term.field === 'in' && term.value === 'trash') ? 'trash' : 'all';
 }
 
 export type SearchSuggestionKind = 'saved' | 'field' | 'value' | 'account' | 'operator' | 'save';
